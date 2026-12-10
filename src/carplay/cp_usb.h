@@ -42,7 +42,11 @@ int usb_open(struct usb* u, unsigned wait_s);   /* the iPhone in its CarPlay con
 int usb_xfer(struct usb_pipe* p, void* data, unsigned n, unsigned ms, unsigned* actual);
 int usb_gone(void);                             /* the iPhone was unplugged */
 unsigned usb_status(struct usb_pipe* p);        /* the status of the pipe's last transfer (the stack may be writing it) */
-void usb_close(struct usb* u);                  /* ends the transfers, then disconnects; safe on a struct that usb_open left
-                                                   half open */
+void usb_close(struct usb* u);                  /* ends the transfers, then disconnects; does not return while a transfer is
+                                                   still with the stack (never disconnects under one); safe on a struct that
+                                                   usb_open left half open */
+/* native_service asks for it (--supervised): the file says what USB resources this process holds (cp_shutdown.h).
+ * required: no connection is made when it cannot be written. Writes "none" at once. */
+int usb_set_owner_file(const char* path, int required);
 
 #endif

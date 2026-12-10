@@ -24,10 +24,12 @@
  *
  * usage: nbt_carplay [--wireless] [--stop-after usb|iap2|net|airplay|video [--seconds N]] [--pcap FILE] [--dump FILE]
  *                    [--audio-dump DIR] [--no-audio] [--no-mic] [--fps N] [--knob-invert] [--state DIR]
- *                    [--fifo PATH|none] [--input PATH]
+ *                    [--fifo PATH|none] [--input PATH] [--supervised [--supervisor PID] [--usb-state FILE]]
  *   --stop-after   end N seconds (default 15) after that step worked: usb = configuration and pipes, iap2 =
  *                  CarPlayStartSession sent, net = the iPhone connected to us over NCM, airplay = pairing and the
  *                  screen stream set up, video = 60 frames written
+ *   --supervised   started by native_service: says in a state file whether it holds USB resources (cp_shutdown.h), and
+ *                  ends when the service is gone (--supervisor: the service's pid)
  * Environment (native_service): NBT_AA_MEDIA_OUT (default input_stereo_1), NBT_AA_PROMPT_OUT (prompts while another
  * source plays, e.g. input_stereo_3), NBT_AUX_SOURCE (our main source, default f6), NBT_KNOB_INVERT=1,
  * NBT_AA_BG_FOCUS=1 (no frames to nbt_decoder while the page is not on screen, cp_screen.c), NBT_DRIVE_SIDE=right
@@ -49,6 +51,7 @@
 #include "psa/crypto.h"
 #include "cp.h"
 #include "cp_lockdown.h"
+#include "cp_shutdown.h"
 #include "cp_tel.h"
 #include "cp_usb.h"
 
@@ -59,6 +62,8 @@ struct cp_options g_opt;
 volatile int g_stop;
 static pthread_mutex_t g_stop_m = PTHREAD_MUTEX_INITIALIZER;
 static int g_stop_fd[2] = {-1, -1};   /* written by the handler, read by the bridge thread; set before the handler is installed */
+static pthread_t g_t_bridge;
+static int g_have_bridge;
 
 int cp_stopping(void)
 {
@@ -112,7 +117,6 @@ static void* stop_bridge(void* arg)
 
 int cp_stop_init(void)
 {
-    pthread_t t;
     int i;
     if (g_stop_fd[0] >= 0)
         return 0;
@@ -124,17 +128,17 @@ int cp_stop_init(void)
         fcntl(g_stop_fd[i], F_SETFL, fcntl(g_stop_fd[i], F_GETFL, 0) | O_NONBLOCK);
         fcntl(g_stop_fd[i], F_SETFD, FD_CLOEXEC);
     }
-    if (pthread_create(&t, 0, stop_bridge, 0)) {
-        close(g_stop_fd[0]);
-        close(g_stop_fd[1]);
-        g_stop_fd[0] = g_stop_fd[1] = -1;
+    if (pthread_create(&g_t_bridge, 0, stop_bridge, 0))
         return -1;
-    }
-    pthread_detach(t);
+    g_have_bridge = 1;
     return 0;
 }
 
 static volatile long long g_reached_at;
+static int g_supervised;   /* --supervised: started by native_service, which looks after us (cp_shutdown.h) */
+static pid_t g_parent;     /* getppid() at the start; when that changes, the service is gone and nobody ends us any more */
+static long g_supervisor;  /* --supervisor PID: the service's own pid, looked at directly (kill 0) as well (0 = not given) */
+static const char* g_usb_state = CP_USB_STATE_FILE;   /* --usb-state: where --supervised says what USB resources we hold */
 static volatile int g_relay_up;   /* wireless: the board's relay is connected (an end of the AirPlay session ends us) */
 
 void cp_reached(int step)
@@ -157,6 +161,13 @@ static void* watch(void* arg)
         }
         if (usb_gone())
             cp_stop_request();
+        if (g_supervised) {   /* native_service was killed or restarted: end like on its SIGTERM */
+            const int rc = g_supervisor > 0 ? kill((pid_t)g_supervisor, 0) : 0;
+            if (cp_supervisor_gone((long)g_parent, g_supervisor, (long)getppid(), rc, rc ? errno : 0)) {
+                say("nbt_carplay: the service is gone: ending");
+                cp_stop_request();
+            }
+        }
         if (g_opt.wireless && g_relay_up && airplay_active() && screen_last_message() &&
             ms_now() - screen_last_message() > 10000) {   /* over Wi-Fi a vanished iPhone closes nothing */
             say("nbt_carplay: nothing from the iPhone for 10 s (out of range?): session over");
@@ -177,6 +188,7 @@ static void* watch(void* arg)
     }
     return 0;
 }
+
 
 static struct usb g_usb;
 
@@ -251,8 +263,8 @@ static pthread_t g_t_watch, g_t_rx, g_t_notify;
 static int g_have_watch, g_have_rx, g_have_notify;
 
 /* The workers started by main, joined AFTER usb_close: the readers leave their loops when the flag is set and their
- * transfer has returned (usb_close ended it; a new one is refused), the watcher within 0.2 s. So none of them is running
- * when the process ends or touches the USB side after the disconnect. */
+ * transfer has returned (usb_close ended them; a new one is refused), the watcher within 0.2 s. So no thread of ours that
+ * works on USB is running when the process ends, and none touches the USB side after the disconnect. */
 static void join_workers(void)
 {
     if (g_have_rx)
@@ -264,11 +276,14 @@ static void join_workers(void)
     if (g_have_watch)
         pthread_join(g_t_watch, 0);
     g_have_watch = 0;
+    if (g_have_bridge)
+        pthread_join(g_t_bridge, 0);
+    g_have_bridge = 0;
 }
 
-/* A start that failed after usb_open was called: the USB side is closed before the process ends (a reader thread may have
- * a transfer with the stack; usb_close ends it before it disconnects, and a half-open connection of a usb_open that
- * failed is disconnected too). Nothing else of the session was started yet (carkit, audio, the call runtime). */
+/* a start that failed after usb_open was called: the USB side is closed (a reader thread may have a transfer with the
+ * stack; usb_close ends it before it disconnects, and does not return while one is still with the stack). Nothing
+ * else of the session was started yet (carkit, audio, the call runtime). */
 static int fail_usb(void)
 {
     cp_stop_request();
@@ -472,7 +487,7 @@ static int usage(void)
 {
     fprintf(stderr, "usage: nbt_carplay [--wireless] [--stop-after usb|iap2|net|airplay|video [--seconds N]] [--pcap FILE] "
                     "[--dump FILE] [--audio-dump DIR] [--no-audio] [--no-mic] [--fps N] [--knob-invert] "
-                    "[--state DIR] [--fifo PATH|none] [--input PATH]\n");
+                    "[--state DIR] [--fifo PATH|none] [--input PATH] [--supervised [--supervisor PID] [--usb-state FILE]]\n");
     return 2;
 }
 
@@ -545,7 +560,15 @@ int main(int argc, char** argv)
             g_opt.knob_invert = 1;
         else if (!strcmp(a, "--wireless"))
             g_opt.wireless = 1;
-        else
+        else if (!strcmp(a, "--supervised"))
+            g_supervised = 1;
+        else if (!strcmp(a, "--supervisor") && v) {
+            g_supervisor = atol(v);
+            ++i;
+        } else if (!strcmp(a, "--usb-state") && v) {
+            g_usb_state = v;
+            ++i;
+        } else
             return usage();
     }
     {
@@ -554,6 +577,11 @@ int main(int argc, char** argv)
     }
     if (g_opt.fps < 15 || g_opt.fps > 60 || g_opt.seconds < 0)
         return usage();
+    g_parent = getppid();
+    if (g_supervised && cp_supervisor_gone((long)g_parent, g_supervisor, (long)g_parent, 0, 0)) {
+        say("nbt_carplay: the service that started us is already gone");   /* before anything of USB is touched */
+        return 1;
+    }
     if (cp_stop_init()) {   /* before the handlers: SIGTERM must always reach the flag */
         say("nbt_carplay: no stop channel");
         return 1;
@@ -561,6 +589,10 @@ int main(int argc, char** argv)
     signal(SIGTERM, cp_stop_signal);
     signal(SIGINT, cp_stop_signal);
     signal(SIGPIPE, SIG_IGN);
+    if (g_supervised && usb_set_owner_file(g_usb_state, 1)) {   /* says "none": no USB resources yet */
+        say("nbt_carplay: the state file for native_service cannot be written");
+        return 1;
+    }
     say("nbt_carplay: %dx%d at %d fps, state in %s%s%s%s", g_opt.width, g_opt.height, g_opt.fps, g_opt.state_dir,
         g_opt.wireless ? ", wireless" : "", g_opt.stop_after ? ", stop after " : "",
         g_opt.stop_after ? steps[g_opt.stop_after] : "");
@@ -615,10 +647,14 @@ int main(int argc, char** argv)
     }
     cp_stop_request();
     carkit_close();
-    tel_stop();
-    audio_stop();
+    /* USB first: the state native_service looks at ("owned") must end when the USB side is closed, not when the audio
+     * output is. tel_stop / audio_stop end threads that call into the car's vendor libraries (no time limit known, nothing
+     * of ours can interrupt a call in progress), none of which touches the USB stack; after "released" the service may
+     * end us if one hangs. */
     usb_close(&g_usb);
     join_workers();
+    tel_stop();
+    audio_stop();
     say("nbt_carplay: over");
     return r ? 1 : 0;
 }
