@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "../carplay/cp_shutdown.h"
 
 #define RUNTIME_DIR "/fs/ram3/nbt-aa-native"
 #define HMI_STATE_FILE "/fs/ram3/nbt-aa-state"
@@ -187,6 +188,259 @@ static void keep_reported(unsigned session)
 {
     if (ms() - g_last_report >= 2000)
         report(g_last_state, session);
+}
+
+static void note(const char* text)
+{
+    printf("[native] %s\n", text);
+}
+
+/* ---- nbt_carplay: ending it, and nothing else on the USB side while an earlier one is still there -------------- */
+
+/* nbt_carplay holds a connection to the USB stack (also with --wireless: the bridge board is a USB device). It is asked
+ * to end with SIGTERM and given 5 s; after that it is only killed when it says (CP_USB_STATE_FILE) that it holds nothing
+ * of the USB stack, because a process that ends with transfers outstanding is not known to be safe for the stack (car
+ * 2026-11-26: io-usb crashed on a transfer of an ended program and the head unit restarted; src/carplay/cp_shutdown.h,
+ * docs/CARPLAY-USB-TEARDOWN.md). Otherwise it is left to finish: the status stays "draining", and neither another
+ * nbt_carplay nor an Android Auto session is started while this one, or one of an earlier service run (carplay.pid), is
+ * there. The loop never waits for it; the service itself still ends when it is asked to. */
+#define CARPLAY_PID_FILE "carplay.pid"
+
+struct carplay_ctx {
+    Child* c;
+    unsigned session;
+};
+
+static struct cp_end_state g_cp_end;
+static pid_t g_cp_last;             /* the child of this service run whose files (carplay.pid, the state file) are ours to remove */
+static int g_cp_draining;           /* the nbt_carplay of this run was told to end and has not been reaped: the control loop
+                                     * calls carplay_drain() once per pass, nothing blocks on it */
+static int g_cp_type;               /* PHONE_CARPLAY / PHONE_BRIDGE of that child */
+static long long g_cp_began;        /* ms(): when it was started */
+static int g_cp_hold_noted;
+#define CARPLAY_PAUSE_FILE "carplay.pause" /* "<until ms>" (monotonic clock): the last nbt_carplay ended without releasing USB */
+
+/* How long after an nbt_carplay that ended while it still owned USB resources (it crashed, or was killed from outside)
+ * nothing is started. Not derived from anything the stack documents: a process that dies with transfers outstanding is
+ * cleaned up by io-usb in a way and at a time nobody has measured on this car. It is a pause for that, not a bound. */
+#define CARPLAY_UNCLEAN_COOLDOWN_MS 10000
+
+static int cpo_alive(void* x)
+{
+    return alive(((struct carplay_ctx*)x)->c);
+}
+
+static int cpo_usb_state(void* x)
+{
+    return cp_usb_state_read(CP_USB_STATE_FILE, (long)((struct carplay_ctx*)x)->c->pid);
+}
+
+/* only called while alive() has said 1 for this pid in this very pass: it is our unreaped child, its pid (and the process
+ * group of the same number) cannot belong to anyone else */
+static void cpo_signal(void* x, int sig)
+{
+    kill(-((struct carplay_ctx*)x)->c->pid, sig);
+}
+
+static long long cpo_now(void* x)
+{
+    (void)x;
+    return ms();
+}
+
+/* only used by cp_end_run(), i.e. when the service itself ends: whatever the reason (a signal, or the lease program died
+ * and the loop ran out), a child that may hold USB is left and not waited for */
+static int cpo_stopping(void* x)
+{
+    (void)x;
+    return 1;
+}
+
+static void cp_hold_note(void)
+{
+    if (!g_cp_hold_noted) {
+        g_cp_hold_noted = 1;
+        note("nbt_carplay does not end and may hold USB transfers: not killed, nothing is started until it is gone");
+    }
+}
+
+static void cpo_idle(void* x, int action)
+{
+    struct carplay_ctx* k = (struct carplay_ctx*)x;
+    if (action == CP_END_HOLD)
+        cp_hold_note();
+    usleep(action == CP_END_HOLD ? 200000 : 20000);
+    keep_reported(k->session);
+}
+
+static void carplay_ops(struct cp_end_ops* o, struct carplay_ctx* x, Child* c, unsigned session)
+{
+    x->c = c;
+    x->session = session;
+    o->ctx = x;
+    o->alive = cpo_alive;
+    o->usb_state = cpo_usb_state;
+    o->signal_group = cpo_signal;
+    o->now = cpo_now;
+    o->stopping = cpo_stopping;
+    o->idle = cpo_idle;
+}
+
+/* an nbt_carplay ended while it may have held USB transfers: the pause is written to a file (RAM, like the stack's own
+ * state), so it also holds after a restart of the service */
+static void carplay_pause_set(void)
+{
+    FILE* f = fopen(CARPLAY_PAUSE_FILE, "w");
+    note("nbt_carplay ended while it may have held USB resources: nothing is started for a while");
+    if (f) {
+        fprintf(f, "%lld\n", ms() + CARPLAY_UNCLEAN_COOLDOWN_MS);
+        fclose(f);
+    }
+}
+
+static int carplay_pause_on(void)
+{
+    char text[40];
+    size_t n;
+    FILE* f = fopen(CARPLAY_PAUSE_FILE, "r");
+    if (!f)
+        return 0;
+    n = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[n] = 0;
+    if (cp_pause_active(text, ms()))
+        return 1;
+    remove(CARPLAY_PAUSE_FILE);
+    return 0;
+}
+
+/* nbt_carplay has been reaped: its files go, and a pause is set if it ended without releasing USB */
+static void carplay_gone(void)
+{
+    if (g_cp_last) { /* not the files of an earlier service run's nbt_carplay that is still there */
+        if (cp_unclean_end(cp_usb_state_read(CP_USB_STATE_FILE, (long)g_cp_last)))
+            carplay_pause_set();
+        remove(CARPLAY_PID_FILE);
+        remove(CP_USB_STATE_FILE);
+        g_cp_last = 0;
+    }
+    memset(&g_cp_end, 0, sizeof(g_cp_end));
+    g_cp_hold_noted = 0;
+}
+
+/* One step of ending nbt_carplay, from the control loop (g_cp_draining): SIGTERM the first time, SIGKILL only when the
+ * state file says it holds nothing of the USB stack (cp_usb_kill_safe), never a wait. 1 = gone (reaped). The loop
+ * goes on with its status and its own end in between; nothing is started while this returns 0 (carplay_blocked()). */
+static int carplay_drain(Child* c, unsigned session)
+{
+    struct carplay_ctx x;
+    struct cp_end_ops o;
+    int action;
+    carplay_ops(&o, &x, c, session);
+    if (!cp_end_poll(&o, &g_cp_end, 5000, 5000, &action)) {
+        if (action == CP_END_HOLD)
+            cp_hold_note();
+        return 0;
+    }
+    carplay_gone();
+    return 1;
+}
+
+/* the service itself ends: 1 = nbt_carplay is gone (reaped). 0 = it is still there and may not be killed: it is left,
+ * with its pid in carplay.pid for the next service run. Blocks (grace 5 s, SIGKILL only when safe, 5 s for the reaping)
+ * because the service has nothing else left to do. */
+static int carplay_end(Child* c, unsigned session)
+{
+    struct carplay_ctx x;
+    struct cp_end_ops o;
+    int gone;
+    carplay_ops(&o, &x, c, session);
+    gone = cp_end_run(&o, &g_cp_end, 5000, 5000);
+    if (gone)
+        carplay_gone();
+    else
+        note("the service ends while nbt_carplay is still there: left running, pid in carplay.pid");
+    return gone;
+}
+
+/* pid is a running nbt_carplay: its command line from "pidin -p <pid> arg" (the pid alone is not enough, it may have been
+ * given to another process since). pidin does not run or print nothing: it is there, so it counts as ours (nothing is
+ * signalled on this account). Decided: fail closed (a process that exists and cannot be identified blocks a start rather
+ * than risk a second USB client); a reused pid with a silent pidin therefore keeps the block until it exits. */
+static int carplay_is_ours(long pid, void* ctx)
+{
+    char cmd[48], line[256];
+    int found = 0, lines = 0;
+    FILE* p;
+    (void)ctx;
+    if (pid <= 0 || (kill((pid_t)pid, 0) != 0 && errno == ESRCH))
+        return 0;
+    snprintf(cmd, sizeof(cmd), "pidin -p %ld arg 2>/dev/null", pid);
+    p = popen(cmd, "r");
+    if (!p)
+        return 1;
+    while (fgets(line, sizeof(line), p)) {
+        ++lines;
+        if (atol(line) == pid && strstr(line, "nbt_carplay"))
+            found = 1;
+    }
+    pclose(p);
+    return lines ? found : 1;
+}
+
+/* an nbt_carplay of an earlier service run is still there (it is not our child: it is only waited for, never signalled
+ * from here; it ends itself when it sees the service is gone). Looked at most every 2 s (pidin). */
+static int carplay_old_alive(void)
+{
+    static long long checked;
+    static int result;
+    if (checked && ms() - checked < 2000)
+        return result;
+    checked = ms();
+    {
+        /* the pid: from carplay.pid, else from the state file the child wrote itself (the service may have died between
+         * the fork and the pid file) */
+        long pid = 0;
+        char word[16];
+        FILE* f = fopen(CARPLAY_PID_FILE, "r");
+        if (f) {
+            if (fscanf(f, "%ld", &pid) != 1)
+                pid = 0;
+            fclose(f);
+        } else if ((f = fopen(CP_USB_STATE_FILE, "r")) != 0) {
+            if (fscanf(f, "%15s %ld", word, &pid) != 2)
+                pid = 0;
+            fclose(f);
+        }
+        if (pid > 0 && carplay_is_ours(pid, 0))
+            result = 1;
+        else {
+            result = 0;
+            /* gone: if it left without releasing USB the evidence is kept as a pause, not thrown away with the file */
+            if (pid > 0 && cp_unclean_end(cp_usb_state_read(CP_USB_STATE_FILE, pid)))
+                carplay_pause_set();
+            remove(CARPLAY_PID_FILE);
+            remove(CP_USB_STATE_FILE);
+        }
+    }
+    return result;
+}
+
+static void carplay_pid_write(const Child* c)
+{
+    FILE* f = fopen(CARPLAY_PID_FILE, "w");
+    g_cp_last = c->pid;
+    if (f) {
+        fprintf(f, "%ld\n", (long)c->pid);
+        fclose(f);
+    }
+}
+
+/* Nothing that works on the USB side starts while an nbt_carplay is being ended or is still there from an earlier run,
+ * nor right after one that ended without releasing USB: not another nbt_carplay and not an Android Auto session. */
+static int carplay_blocked(void)
+{
+    return g_cp_draining || carplay_old_alive() || carplay_pause_on();
 }
 
 /* ---- phone detection --------------------------------------------------------------------------------------------- */
@@ -956,6 +1210,32 @@ int main(int argc, char** argv)
 
     /* ---- one Android Auto session per loop pass ---- */
     while (!stopping && alive(&lease)) {
+        /* nbt_carplay is being ended: one non-blocking step per pass. While it holds USB resources it stays (not killed). */
+        if (g_cp_draining && carplay_drain(&carplay, session)) {
+            g_cp_draining = 0;
+            unlink("/fs/ram3/nbt-aa-bt-off");   /* nbt_knob: the NBT's Bluetooth audio for this iPhone back on */
+            unlink("/fs/ram3/nbt-aa-phonecall");
+            if (g_cp_type != PHONE_BRIDGE) {
+                if (ms() - g_cp_began >= 60000)
+                    carplay_failures = 0;
+                else if (++carplay_failures >= 3) {
+                    printf("[native] nbt_carplay ended early 3 times: the iPhone is left alone until it is unplugged\n");
+                    if (find_phone(&bus, &device) == PHONE_CARPLAY)   /* its address after the CarPlay re-connect */
+                        ignore_dev(bus, device, found_v, found_p);
+                    carplay_failures = 0;
+                }
+            }
+            if (!stopping)
+                sleep(2);
+            continue;
+        }
+        /* no Android Auto session and no second nbt_carplay while one is still ending, still there from an earlier run of
+         * the service, or just ended without releasing USB */
+        if (carplay_blocked()) {
+            report("draining", session);
+            usleep(500000);
+            continue;
+        }
         /* Optional HMI gate (file gate.mode in the runtime directory): the phone is only touched after the Android Auto
          * page in the HMI was opened, which creates /fs/ram3/nbt-aa-request (see src/idrive/aa_entry_plugin.cpp). */
         if ((gate || access(GATE_FILE, F_OK) == 0) && access(HMI_REQUEST_FILE, F_OK)) {
@@ -985,8 +1265,8 @@ int main(int argc, char** argv)
          * and writes the picture into annexb.fifo for nbt_decoder, as oneplus_native does; it ends when the iPhone is
          * unplugged or the session fails. Three short runs in a row: the iPhone is left alone until it is unplugged. */
         if (type == PHONE_CARPLAY || type == PHONE_BRIDGE) {
-            char* args[] = {"./nbt_carplay", 0, 0};
-            char cpname[40];
+            char* args[] = {"./nbt_carplay", "--supervised", "--supervisor", 0, 0, 0};
+            char cpname[40], supervisor[16];
             long long began;
             ++session;
             report("starting_decoder", session);
@@ -996,13 +1276,18 @@ int main(int argc, char** argv)
                 continue;
             }
             snprintf(cpname, sizeof(cpname), "carplay-%u.log", session);
+            snprintf(supervisor, sizeof(supervisor), "%ld", (long)getpid());   /* it ends itself if we are killed */
+            args[3] = supervisor;
             if (type == PHONE_BRIDGE)   /* waits for iPhones over the board, one session per run */
-                args[1] = "--wireless";
+                args[4] = "--wireless";
             unlink("/fs/ram3/nbt-aa-media");
             unlink("/fs/ram3/nbt-aa-nowplaying");   /* an Android Auto session's title (nbt_knob's track list) */
             drive_side();
             setenv("LD_LIBRARY_PATH", SYSTEM_LIBRARY_PATH, 1);
+            remove(CP_USB_STATE_FILE);   /* no state of an earlier run */
             carplay = spawn(args, 0, cpname);
+            if (carplay.pid)
+                carplay_pid_write(&carplay);
             setenv("LD_LIBRARY_PATH", CINEMO_LIBRARY_PATH, 1);
             report("running", session);
             began = ms();
@@ -1011,24 +1296,11 @@ int main(int argc, char** argv)
                 keep_reported(session);
             }
             report("draining", session);
-            end(&carplay);
-            unlink("/fs/ram3/nbt-aa-bt-off");   /* nbt_knob: the NBT's Bluetooth audio for this iPhone back on */
-            unlink("/fs/ram3/nbt-aa-phonecall");
-            if (type == PHONE_BRIDGE) {
-                if (!stopping)
-                    sleep(2);
-                continue;
-            }
-            if (ms() - began >= 60000)
-                carplay_failures = 0;
-            else if (++carplay_failures >= 3) {
-                printf("[native] nbt_carplay ended early 3 times: the iPhone is left alone until it is unplugged\n");
-                if (find_phone(&bus, &device) == PHONE_CARPLAY)   /* its address after the CarPlay re-connect */
-                    ignore_dev(bus, device, found_v, found_p);
-                carplay_failures = 0;
-            }
-            if (!stopping)
-                sleep(2);
+            /* the end is one step per pass of the outer loop (above): SIGTERM, 5 s, and SIGKILL only if the state file says
+             * it holds nothing of the USB stack; the rest of this branch runs when it has been reaped */
+            g_cp_draining = 1;
+            g_cp_type = type;
+            g_cp_began = began;
             continue;
         }
         /* The last attempt failed (user 2026-11-12: after "Restart Android Auto" the phone often did not come back until
@@ -1225,7 +1497,7 @@ int main(int argc, char** argv)
     }
 
 done:
-    end(&carplay);
+    carplay_end(&carplay, session);
     /* nbt_decoder stays for the next service run (keep_decoder) */
     if (dmode && alive(&ndec))
         kept = 1;
