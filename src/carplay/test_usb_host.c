@@ -22,6 +22,7 @@
  *
  * T-G: an OUT transfer that is aborted at its timeout returns ETIMEDOUT (EIO only if the abort's completion does not
  * come); the test asserts the code as it is.
+ * The held connection with pending pipes is tested in test_usb_lifecycle.c.
  * Not tested here: the real stock handlers (end_ipod_handlers is never reached: attach succeeds in every scenario), the
  * lwIP side, nbt_carplay.c.
  */
@@ -189,6 +190,7 @@ static void reset_all(void)
     g_armed = 0;
     g_quiet = 0;
     g_closing = 0;
+    g_inflight = 0;
     g_stop = 0;
     g_now_ms = 0;
     memset(&g_opt, 0, sizeof(g_opt));

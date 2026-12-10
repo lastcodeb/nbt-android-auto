@@ -1,8 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Copyright (C) 2026 JayJay3071 and the NBT Android Auto contributors */
 /* Behavioural host test of the CarPlay USB layer: configuration selection, device identity, transfer submission against
- * usb_close, and the teardown of nbt_carplay (usb_open failures, failed starts, SIGTERM at various points, late aborts)
- * against the test-only usbdi stand-in (test/fake_usbdi.c).
+ * usb_close, the teardown of nbt_carplay (usb_open failures, failed starts, SIGTERM at various points, pending / late /
+ * failing aborts, a stack that never ends an aborted transfer) and the state file of --supervised, against the test-only
+ * usbdi stand-in (test/fake_usbdi.c).
  *
  * Only interfaces that exist in the base (upstream) code as well are used: usb_open / usb_xfer / usb_gone /
  * usb_close and struct usb of cp_usb.h, and nbt_carplay.c's own main (compiled as nbt_carplay_main, everything it calls
@@ -10,8 +11,8 @@
  * base files; the scenarios that describe a defect of the base fail there (by behaviour, not by compile error).
  *
  * Every scenario runs in a child process (own statics, own SIGTERM); children run in parallel. USB_LIFECYCLE_SERIAL=1:
- * one after the other. USB_LIFECYCLE_ONLY=text runs the scenarios whose name contains it. USB_LIFECYCLE_VERBOSE=1 prints
- * the log lines of the code under test.
+ * one after the other. USB_LIFECYCLE_LONG=1 adds scenarios that wait out the 2 s abort waits of a stack that never ends
+ * an aborted transfer (about 13 s). USB_LIFECYCLE_VERBOSE=1 prints the log lines of the code under test.
  *
  * The fake is not the QNX stack. What the tests assume about it (not verified against the QNX headers or the car):
  * callbacks run on any thread, one per instance; usbd_io returns at once and calls the completion later;
@@ -41,9 +42,12 @@
 #include "cp_lockdown.h"
 #include "cp_usb.h"
 #include <sys/usbdi.h>
+#ifndef BASELINE_BUILD   /* the unpatched base has no supervision files; the scenarios that need them are left out there */
+#include "cp_shutdown.h"
+#endif
 
 #define APPLE_VENDOR 0x05ac
-#define BUDGET_MS 4500   /* the service waits 5 s after SIGTERM */
+#define BUDGET_MS 4500   /* native_service waits 5 s after SIGTERM, then SIGKILL */
 #ifndef CP_STOPPING   /* the unpatched base */
 #define CP_STOPPING() g_stop
 #endif
@@ -304,11 +308,27 @@ static void* sig_thread(void* a)
     return 0;
 }
 
-/* nbt_carplay's main; sig_ms > 0: `count` SIGTERMs from that many ms on. Returns the ms from the signal (or the start) to the
- * return of main. */
-static long long run_main_n(unsigned sig_ms, unsigned count, int* rc)
+static long g_sup_pid;   /* --supervisor for the supervised runs (0: not given) */
+
+/* one state file per scenario: they run side by side in one directory */
+static const char* state_path(void)
+{
+    static char path[64];
+    if (!path[0])
+        snprintf(path, sizeof(path), "./usb.state.%ld", (long)getpid());
+    return path;
+}
+#define USB_STATE_FILE state_path()
+
+/* nbt_carplay's main; sig_ms > 0: `count` SIGTERMs from that many ms on; sup: started as by native_service. Returns the
+ * ms from the signal (or the start) to the return of main. */
+static long long run_main_n(unsigned sig_ms, unsigned count, int sup, int* rc)
 {
     char* argv_plain[] = {(char*)"nbt_carplay", (char*)"--state", (char*)".", 0};
+    char sup_text[16];
+    char* argv_sup[] = {(char*)"nbt_carplay", (char*)"--state", (char*)".", (char*)"--supervised", (char*)"--usb-state",
+                        (char*)state_path(), (char*)"--supervisor", sup_text, 0};
+    sup_text[0] = 0;
     struct sig_arg s;
     pthread_t t;
     long long t0 = now_ms(), t1;
@@ -317,7 +337,9 @@ static long long run_main_n(unsigned sig_ms, unsigned count, int* rc)
     s.at = 0;
     if (sig_ms && pthread_create(&t, 0, sig_thread, &s) == 0)
         pthread_detach(t);
-    *rc = nbt_carplay_main(3, argv_plain);
+    if (sup && g_sup_pid > 0)
+        snprintf(sup_text, sizeof(sup_text), "%ld", g_sup_pid);
+    *rc = sup ? nbt_carplay_main(g_sup_pid > 0 ? 8 : 6, argv_sup) : nbt_carplay_main(3, argv_plain);
     t1 = now_ms();
     {
         const long long at = __atomic_load_n(&s.at, __ATOMIC_SEQ_CST);
@@ -327,7 +349,7 @@ static long long run_main_n(unsigned sig_ms, unsigned count, int* rc)
 
 static long long run_main(unsigned sig_ms, int* rc)
 {
-    return run_main_n(sig_ms, 1, rc);
+    return run_main_n(sig_ms, 1, 0, rc);
 }
 
 /* ---- scenarios: configuration selection and identity (usb_open) ---- */
@@ -693,7 +715,26 @@ static void sc_main_sigterm_slow(void)
     check_closed();
 }
 
-/* ---- scenarios: usb_close with transfers that the stack ends late ---- */
+/* ---- scenarios: a stack that does not end aborted transfers (the connection is not given up under them) ---- */
+
+struct closer {
+    struct usb* u;
+    int done;
+};
+
+static void* closer_thread(void* a)
+{
+    struct closer* c = (struct closer*)a;
+    usb_close(c->u);
+    __atomic_store_n(&c->done, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+static void sleep_until(long long t0, long long ms)
+{
+    while (now_ms() - t0 < ms)
+        usleep(10000);
+}
 
 /* five transfers with the stack: reads on the three input pipes, and a write that timed out on each output pipe (its
  * abort did not end it: the pipe keeps the old transfer) */
@@ -728,6 +769,31 @@ static void sc_close_five_late(void)
     printf("    usb_close with 5 pending pipes completing 100..400 ms after their abort: %lld ms\n", t);
     CHECK(t < 3000);
     CHECK(fk_aborts() >= 5);
+    check_closed();
+}
+
+/* one pipe's transfer is not ended by its abort (and the abort reports an error): the stack ends it 5 s later, after the
+ * two rounds of waiting are over (4.2 s). The base disconnects at 4.2 s with the transfer still with the stack. */
+static void sc_close_one_stuck_late(void)
+{
+    struct usb u;
+    struct closer c;
+    pthread_t t;
+    long long t0;
+    CHECK(open_configured(&u) == 0);
+    read_pending(&u);
+    fk_set_pipe_abort(0x82, FKA_NEVER, EIO, 0);   /* mux in: abort fails, transfer stays */
+    c.u = &u;
+    c.done = 0;
+    t0 = now_ms();
+    pthread_create(&t, 0, closer_thread, &c);
+    sleep_until(t0, 5000);
+    CHECK(fk_pending_now() == 1);
+    CHECK(fk_disconnects() == 0);   /* held: the base has disconnected by now */
+    fk_complete_pipe(0x82, FK_ABORTED, 0);
+    pthread_join(t, 0);
+    printf("    one transfer ended by the stack 5 s after the abort: usb_close returned %lld ms after the start\n",
+           now_ms() - t0);
     check_closed();
 }
 
@@ -776,6 +842,51 @@ static void sc_close_replug(void)
     check_closed();
 }
 
+/* LONG: three pipes whose transfer the stack does not end (abort fails / does nothing): the old behaviour disconnected
+ * at 12.2 s; now nothing is disconnected until the stack ends them */
+static void stuck_hold(unsigned five, int abort_rc)
+{
+    struct usb u;
+    struct closer c;
+    pthread_t t;
+    long long t0;
+    CHECK(open_configured(&u) == 0);
+    if (five)
+        make_five_pending(&u);
+    else
+        read_pending(&u);
+    fk_set_abort(FKA_NEVER, abort_rc, 0);
+    c.u = &u;
+    c.done = 0;
+    t0 = now_ms();
+    pthread_create(&t, 0, closer_thread, &c);
+    sleep_until(t0, five ? 22000 : 14000);   /* 2 rounds x N x 2 s + 0.2 s = 12.2 s / 20.2 s */
+    CHECK(!__atomic_load_n(&c.done, __ATOMIC_SEQ_CST));
+    CHECK(fk_disconnects() == 0);
+    CHECK(fk_pending_now() == (five ? 5u : 3u));
+    CHECK(fk_io_after_disconnect() == 0);
+    fk_complete_all(FK_ABORTED, 0);
+    pthread_join(t, 0);
+    CHECK(fk_disconnects() == 1);
+    CHECK(fk_pending_at_disconnect() == 0);
+    CHECK(fk_io_after_disconnect() == 0);
+}
+
+static void sc_close_stuck3(void)
+{
+    stuck_hold(0, EOK);
+}
+
+static void sc_close_stuck3_abort_fails(void)
+{
+    stuck_hold(0, EIO);
+}
+
+static void sc_close_stuck5(void)
+{
+    stuck_hold(1, EOK);
+}
+
 /* SIGTERM, several stop requests in a row */
 static void sc_main_sigterm_repeated(void)
 {
@@ -783,7 +894,7 @@ static void sc_main_sigterm_repeated(void)
     long long t;
     fake_configured(0);
     g_mux_pending = 1;
-    t = run_main_n(2500, 4, &rc);
+    t = run_main_n(2500, 4, 0, &rc);
     printf("    4 x SIGTERM in 60 ms in a session: %lld ms to exit\n", t);
     CHECK(t < 1500);
     check_closed();
@@ -804,6 +915,264 @@ static void sc_main_sigterm_carplay_wait(void)
     CHECK(t < 1500);
     CHECK(fk_disconnects() == 1);
 }
+
+static long long g_probe_at;
+static volatile int g_sampled;
+static unsigned g_sample_disc, g_sample_pending;
+static int g_sample_state, g_sample_complete, g_sample_wait_unresolved;   /* complete: the stack ends the transfers after the sample */
+
+static void* sample_thread(void* a)
+{
+    (void)a;
+    while (now_ms() < g_probe_at)
+        usleep(5000);
+#ifndef BASELINE_BUILD
+    if (g_sample_wait_unresolved)   /* the rounds take as long as the clock makes them: wait for the state, not for a time */
+        while (now_ms() < g_probe_at + 20000 && cp_usb_state_read(USB_STATE_FILE, (long)getpid()) != CP_USB_UNRESOLVED)
+            usleep(5000);
+#endif
+    g_sample_disc = fk_disconnects();
+    g_sample_pending = fk_pending_now();
+#ifndef BASELINE_BUILD
+    g_sample_state = cp_usb_state_read(USB_STATE_FILE, (long)getpid());
+#endif
+    if (g_sample_complete)
+        fk_complete_all(FK_ABORTED, 0);
+    __atomic_store_n(&g_sampled, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+
+/* the state of the program at `at_ms` from now, taken by another thread */
+static void sample_at(long long at_ms)
+{
+    pthread_t t;
+    g_probe_at = now_ms() + at_ms;
+    g_sampled = 0;
+    if (pthread_create(&t, 0, sample_thread, 0) == 0)
+        pthread_detach(t);
+}
+
+/* LONG: SIGTERM, the stack never ends the aborted transfers of the 3 pipes: at 14 s (the old code returned at 12.2 s) the
+ * connection is still open with the three transfers; once the stack ends them, the program ends. */
+static void sc_main_sigterm_stuck(void)
+{
+    int rc;
+    long long t;
+    fake_configured(0);
+    g_mux_pending = 1;
+    fk_set_abort(FKA_NEVER, EOK, 0);
+    g_sample_complete = 1;
+    sample_at(2500 + 14000);
+    t = run_main(2500, &rc);
+    while (!__atomic_load_n(&g_sampled, __ATOMIC_SEQ_CST))
+        usleep(10000);
+    printf("    SIGTERM, aborts never complete (3 pending pipes): at +14 s %u disconnect(s), %u transfer(s) with the stack; "
+           "main returned %lld ms after the signal\n",
+           g_sample_disc, g_sample_pending, t);
+    CHECK(g_sample_disc == 0);
+    CHECK(g_sample_pending == 3);
+    CHECK(fk_pending_at_disconnect() == 0);
+}
+
+#ifndef BASELINE_BUILD
+/* ---- scenarios: started as native_service starts it (--supervised): the state file ---- */
+
+static int state_now(void)
+{
+    return cp_usb_state_read(USB_STATE_FILE, (long)getpid());
+}
+
+/* SIGTERM in a session: "owned" while it runs, "released" once the connection is gone */
+static void sc_sup_session(void)
+{
+    int rc;
+    long long t;
+    unlink(USB_STATE_FILE);
+    fake_configured(0);
+    g_mux_pending = 1;
+    sample_at(2000);
+    t = run_main_n(2500, 1, 1, &rc);
+    while (!__atomic_load_n(&g_sampled, __ATOMIC_SEQ_CST))
+        usleep(10000);
+    printf("    supervised: state in the session %s, after the end %s (%lld ms to exit)\n", cp_usb_state_name(g_sample_state),
+           cp_usb_state_name(state_now()), t);
+    CHECK(g_sample_state == CP_USB_OWNED);
+    CHECK(state_now() == CP_USB_RELEASED);
+    CHECK(!cp_usb_kill_safe(g_sample_state) && cp_usb_kill_safe(state_now()));
+    check_closed();
+}
+
+/* the audio output (vendor library) does not return from audio_stop: the USB side is released before it is called, so
+ * the state is final ("released", the service may kill) while the process still hangs there */
+static void sc_sup_audio_hang(void)
+{
+    int rc;
+    long long t;
+    unlink(USB_STATE_FILE);
+    fake_configured(0);
+    g_mux_pending = 1;
+    g_audio_stop_ms = 2500;
+    sample_at(2500 + 1200);   /* after the SIGTERM, within the hang */
+    t = run_main_n(2500, 1, 1, &rc);
+    while (!__atomic_load_n(&g_sampled, __ATOMIC_SEQ_CST))
+        usleep(10000);
+    printf("    audio_stop hangs 2.5 s: at the sample state %s, %u disconnect(s), audio_stop entered %d; main returned %lld ms "
+           "after the signal\n", cp_usb_state_name(g_sample_state), g_sample_disc, g_audio_stop_in, t);
+    CHECK(g_audio_stop_in == 1);
+    CHECK(g_sample_state == CP_USB_RELEASED);
+    CHECK(g_sample_disc == 1);
+    CHECK(t >= 2000);   /* it did hang */
+    check_closed();
+}
+
+/* started with --supervisor naming the (live) parent: a normal session and end */
+static void sc_sup_supervisor_live(void)
+{
+    int rc;
+    unlink(USB_STATE_FILE);
+    fake_configured(0);
+    g_mux_pending = 1;
+    g_sup_pid = (long)getppid();
+    run_main_n(2500, 1, 1, &rc);
+    CHECK(state_now() == CP_USB_RELEASED);
+    check_closed();
+}
+
+/* --supervisor names a process that is not our parent (the service that started us is gone, we were reparented before
+ * the first look): nothing of USB is touched, no state file */
+static void sc_sup_supervisor_dead(void)
+{
+    int rc;
+    pid_t h = fork();
+    if (h == 0)
+        _exit(0);
+    waitpid(h, 0, 0);   /* gone, and reaped */
+    unlink(USB_STATE_FILE);
+    fake_configured(0);
+    g_sup_pid = (long)h;
+    run_main_n(0, 0, 1, &rc);
+    CHECK(rc == 1);
+    CHECK(fk_connects() == 0);
+    CHECK(state_now() == CP_USB_UNKNOWN);   /* the file was never written */
+}
+
+/* a start that fails after the connection was made ends released as well */
+static void sc_sup_start_fails(void)
+{
+    int rc;
+    unlink(USB_STATE_FILE);
+    fake_configured(0);
+    g_airplay_rc = -1;
+    g_airplay_delay_ms = 300;
+    run_main_n(0, 0, 1, &rc);
+    CHECK(rc == 1);
+    CHECK(state_now() == CP_USB_RELEASED);
+    check_closed();
+}
+
+/* SIGTERM while no iPhone is there: the connection is made and ended, released */
+static void sc_sup_no_iphone(void)
+{
+    int rc;
+    unlink(USB_STATE_FILE);
+    fk_reset();
+    run_main_n(300, 1, 1, &rc);
+    CHECK(rc == 1);
+    CHECK(state_now() == CP_USB_RELEASED);
+    CHECK(fk_disconnects() == 1);
+}
+
+/* the state file cannot be written: no connection is made at all */
+static void sc_sup_unwritable(void)
+{
+    char* argv[] = {(char*)"nbt_carplay", (char*)"--state", (char*)".", (char*)"--supervised", (char*)"--usb-state",
+                    (char*)"./no-such-directory/usb.state", 0};
+    int rc;
+    fake_configured(0);
+    rc = nbt_carplay_main(6, argv);
+    CHECK(rc == 1);
+    CHECK(fk_connects() == 0);
+}
+
+/* LONG: the stack never ends the aborted transfers: "unresolved" in the file, nothing disconnected, and the policy of
+ * native_service does not kill; after the stack ends them: released */
+static void sc_sup_stuck(void)
+{
+    int rc;
+    unlink(USB_STATE_FILE);
+    g_sample_wait_unresolved = 1;
+    fake_configured(0);
+    g_mux_pending = 1;
+    fk_set_abort(FKA_NEVER, EOK, 0);
+    g_sample_complete = 1;
+    sample_at(2500 + 14000);
+    run_main_n(2500, 1, 1, &rc);
+    while (!__atomic_load_n(&g_sampled, __ATOMIC_SEQ_CST))
+        usleep(10000);
+    printf("    supervised, stuck: once unresolved, state %s, %u disconnect(s), %u transfer(s) with the stack; at the end %s\n",
+           cp_usb_state_name(g_sample_state), g_sample_disc, g_sample_pending, cp_usb_state_name(state_now()));
+    CHECK(g_sample_state == CP_USB_UNRESOLVED);
+    CHECK(g_sample_disc == 0);
+    CHECK(cp_end_step(0, 14000, 0, g_sample_state, 5000, 5000) == CP_END_HOLD);   /* native_service does not kill it */
+    CHECK(state_now() == CP_USB_RELEASED);
+    CHECK(cp_end_step(0, 17000, 0, state_now(), 5000, 5000) == CP_END_SIGKILL);   /* and may, now that nothing is left */
+    CHECK(fk_pending_at_disconnect() == 0);
+}
+
+/* native_service is killed (restart script) while the session runs: nobody sends SIGTERM; the supervised program sees its
+ * parent gone and ends by itself, with its transfers ended before the disconnect */
+static void sc_sup_parent_gone(void)
+{
+    int pf[2], res[4] = {0, 0, 0, 0}, st;
+    pid_t m;
+    fd_set rf;
+    struct timeval tv;
+    long long t0;
+    CHECK(pipe(pf) == 0);
+    m = fork();
+    if (m == 0) {   /* the "service" */
+        alarm(60);
+        pid_t r = fork();
+        if (r == 0) {   /* the nbt_carplay */
+            int rc;
+            close(pf[0]);
+            alarm(60);
+            unlink(USB_STATE_FILE);
+            fake_configured(0);
+            g_mux_pending = 1;
+            g_sup_pid = (long)getppid();   /* told to it as native_service does */
+            run_main_n(0, 0, 1, &rc);
+            res[0] = (int)fk_disconnects();
+            res[1] = (int)fk_pending_at_disconnect();
+            res[2] = state_now();
+            res[3] = 1;
+            (void)write(pf[1], res, sizeof(res));
+            _exit(0);
+        }
+        close(pf[1]);
+        for (;;)
+            pause();
+    }
+    close(pf[1]);
+    usleep(2500000);   /* the session runs */
+    t0 = now_ms();
+    kill(m, SIGKILL);
+    waitpid(m, &st, 0);
+    FD_ZERO(&rf);
+    FD_SET(pf[0], &rf);
+    tv.tv_sec = 8;
+    tv.tv_usec = 0;
+    if (select(pf[0] + 1, &rf, 0, 0, &tv) > 0 && read(pf[0], res, sizeof(res)) != (ssize_t)sizeof(res))
+        res[3] = 0;
+    printf("    service killed in a session: nbt_carplay ended after %lld ms, disconnects %d, pending at the disconnect %d, "
+           "state %s\n", now_ms() - t0, res[0], res[1], cp_usb_state_name(res[2]));
+    CHECK(res[3] == 1);
+    CHECK(now_ms() - t0 < 5000);
+    CHECK(res[0] == 1);
+    CHECK(res[1] == 0);
+    CHECK(res[2] == CP_USB_RELEASED);
+}
+#endif
 
 struct scen {
     const char* name;
@@ -828,10 +1197,26 @@ static const struct scen g_scen[] = {
     {"main: SIGTERM during the NCM class requests", sc_main_sigterm_params, 0},
     {"main: SIGTERM with aborts completing late", sc_main_sigterm_slow, 0},
     {"close: five pending pipes completing late", sc_close_five_late, 0},
+    {"close: one transfer ended by the stack after both rounds", sc_close_one_stuck_late, 0},
     {"close: called twice", sc_close_twice, 0},
     {"close: removal and insertion while waiting", sc_close_replug, 0},
     {"main: repeated SIGTERM", sc_main_sigterm_repeated, 0},
     {"main: SIGTERM while waiting for the CarPlay configuration", sc_main_sigterm_carplay_wait, 0},
+    {"main: SIGTERM, aborts never complete [long]", sc_main_sigterm_stuck, 1},
+    {"close: three transfers never ended, abort ok [long]", sc_close_stuck3, 1},
+    {"close: three transfers never ended, abort fails [long]", sc_close_stuck3_abort_fails, 1},
+    {"close: five transfers never ended [long]", sc_close_stuck5, 1},
+#ifndef BASELINE_BUILD
+    {"supervised: state in a session and after it", sc_sup_session, 0},
+    {"supervised: state after a failed start", sc_sup_start_fails, 0},
+    {"supervised: state without an iPhone", sc_sup_no_iphone, 0},
+    {"supervised: state file not writable, no connection", sc_sup_unwritable, 0},
+    {"supervised: audio_stop hangs, USB already released", sc_sup_audio_hang, 0},
+    {"supervised: --supervisor names the parent", sc_sup_supervisor_live, 0},
+    {"supervised: --supervisor is not the parent, nothing touched", sc_sup_supervisor_dead, 0},
+    {"supervised: service killed, nbt_carplay ends by itself", sc_sup_parent_gone, 0},
+    {"supervised: stuck transfers, unresolved, then released [long]", sc_sup_stuck, 1},
+#endif
 };
 
 #define NSCEN (sizeof(g_scen) / sizeof(g_scen[0]))
